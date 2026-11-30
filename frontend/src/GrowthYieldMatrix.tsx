@@ -76,6 +76,10 @@ export default function GrowthYieldMatrix() {
         </span>
       </div>
 
+      <p className="text-sm text-slate-500 -mt-6 mb-6">
+        Growth is holistic, with no single indicator: changes in the tech and AI landscape, earnings, and future outlook.
+      </p>
+
       <div className="flex flex-col md:flex-row">
         {/* Y-Axis Label */}
         <div className="hidden md:flex flex-col justify-between items-center mr-6 py-12">
