@@ -9,3 +9,4 @@ frontend/dist/
 
 # Mac OS
 .DS_Store
+.venv/

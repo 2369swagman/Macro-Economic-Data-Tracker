@@ -1,5 +1,7 @@
 import os
 import math
+import time
+from pathlib import Path
 from typing import Dict, Any, Optional, List
 from datetime import datetime, timedelta
 import pandas as pd
@@ -8,6 +10,7 @@ import xml.etree.ElementTree as ET
 from fastapi import FastAPI, HTTPException, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from fredapi import Fred
 import yfinance as yf
@@ -24,59 +27,57 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    # Comma-separated list, e.g. "https://my-frontend.example.com". Defaults to "*".
+    allow_origins=[o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# In-memory storage for manual PMI overrides
-PMI_OVERRIDES: Dict[str, Optional[float]] = {
-    "ism_manufacturing": None,
-    "ism_non_manufacturing": None,
-    "chicago_pmi": None
-}
-
-PREVIOUS_OVERRIDES: Dict[str, Optional[float]] = {
-    "ism_manufacturing": None,
-    "ism_non_manufacturing": None,
-    "chicago_pmi": None
-}
-
-EXPECTED_OVERRIDES: Dict[str, Optional[float]] = {
-    "Unemployment Rate": None,
-    "Initial Jobless Claims": None,
-    "Nonfarm Payrolls": None,
-    "CPI (YoY)": None,
-    "Core CPI (YoY)": None,
-    "PPI (MoM)": None,
-    "ISM Manufacturing PMI": None,
-    "ISM Non-Manufacturing PMI": None,
-    "Chicago PMI": None,
-    "Consumer Confidence": None
-}
-
-class OverridesRequest(BaseModel):
+# Manual inputs (PMIs and consensus values) are kept in the browser and sent with each
+# dashboard request, so the API holds no state and survives restarts / multiple instances.
+class PmiValues(BaseModel):
     ism_manufacturing: Optional[float] = Field(None, description="ISM Manufacturing PMI value")
     ism_non_manufacturing: Optional[float] = Field(None, description="ISM Non-Manufacturing PMI value")
     chicago_pmi: Optional[float] = Field(None, description="Chicago PMI value")
-    expected_values: Optional[Dict[str, Optional[float]]] = Field(None, description="Expected/Consensus values for indicators")
+
+class ManualInputs(BaseModel):
+    pmi: PmiValues = Field(default_factory=PmiValues, description="Current period PMI values")
+    previous_pmi: PmiValues = Field(default_factory=PmiValues, description="Previous period PMI values")
+    expected_values: Dict[str, Optional[float]] = Field(default_factory=dict, description="Expected/Consensus values keyed by indicator name")
+
+# Simple in-process TTL cache so each page load doesn't re-download every FRED series
+CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
+_CACHE: Dict[str, Any] = {}
+
+def _cache_get(key: str):
+    hit = _CACHE.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL_SECONDS:
+        return hit[1]
+    return None
+
+def _cache_set(key: str, value: Any) -> None:
+    _CACHE[key] = (time.time(), value)
 
 # Helper to fetch Fred client
-def get_fred_client(api_key: Optional[str] = None) -> Fred:
-    key = api_key or os.getenv("FRED_API_KEY")
+def get_fred_client() -> Fred:
+    key = os.getenv("FRED_API_KEY")
     if not key:
         raise HTTPException(
-            status_code=400,
-            detail="FRED_API_KEY is missing. Please set FRED_API_KEY environment variable or pass ?fred_api_key=YOUR_KEY in the query parameter."
+            status_code=500,
+            detail="FRED_API_KEY is not configured on the server. Set the FRED_API_KEY environment variable."
         )
     return Fred(api_key=key)
 
 # Helper to fetch latest series value and history safely
 def fetch_fred_series(fred: Fred, series_id: str, limit_months: int = 24) -> pd.Series:
+    cached = _cache_get(f"fred:{series_id}")
+    if cached is not None:
+        return cached
     try:
         series = fred.get_series(series_id)
         series = series.dropna()
+        _cache_set(f"fred:{series_id}", series)
         return series
     except Exception as e:
         raise HTTPException(
@@ -86,25 +87,26 @@ def fetch_fred_series(fred: Fred, series_id: str, limit_months: int = 24) -> pd.
 
 # Helper to fetch VIX via yfinance
 def fetch_vix_data() -> Dict[str, Any]:
+    cached = _cache_get("vix")
+    if cached is not None:
+        return cached
+    unavailable = {"latest_vix": None, "status": "VIX data unavailable", "alert": False}
     try:
         ticker = yf.Ticker("^VIX")
         hist = ticker.history(period="5d")
         if hist.empty:
-            return {"latest_vix": 18.5, "status": "Optimism (Low Fear)", "alert": False}
+            return unavailable
         latest_val = float(hist["Close"].iloc[-1])
         alert = latest_val > 30.0
-        return {
+        result = {
             "latest_vix": round(latest_val, 2),
             "status": "High Fear Alert" if alert else "Optimism / Low Fear",
             "alert": alert
         }
+        _cache_set("vix", result)
+        return result
     except Exception as e:
-        return {
-            "latest_vix": 18.5,
-            "error": str(e),
-            "status": "Optimism (Low Fear)",
-            "alert": False
-        }
+        return {**unavailable, "error": str(e)}
 
 # Categorize individual metrics
 def evaluate_metric(category: str, metric_name: str, value: Optional[float], observation_period: str = "", previous_value: Optional[float] = None) -> Dict[str, Any]:
@@ -189,7 +191,7 @@ def evaluate_metric(category: str, metric_name: str, value: Optional[float], obs
         "value": value,
         "previous_value": previous_value,
         "observation_period": observation_period,
-        "expected_value": EXPECTED_OVERRIDES.get(metric_name),
+        "expected_value": None,
         "score": score,
         "status": status,
         "threshold_info": threshold_info
@@ -293,48 +295,10 @@ def calculate_market_quadrant(val_ffr: float, ffr_trend: str, walcl_latest: floa
         "walcl_change_pct": round(walcl_change_pct, 2)
     }
 
-@app.post("/api/roll-period", summary="Roll Over Manual Period")
-def roll_period():
-    """Moves current PMIs to previous PMIs, and clears current PMIs and Consensus values."""
-    for key in PMI_OVERRIDES:
-        PREVIOUS_OVERRIDES[key] = PMI_OVERRIDES[key]
-        PMI_OVERRIDES[key] = None
-        
-    for key in EXPECTED_OVERRIDES:
-        EXPECTED_OVERRIDES[key] = None
-        
-    return {
-        "message": "Period rolled successfully.",
-        "current_pmi_values": PMI_OVERRIDES,
-        "previous_pmi_values": PREVIOUS_OVERRIDES,
-        "current_expected_values": EXPECTED_OVERRIDES
-    }
-
-# Endpoint to update manual overrides
-@app.post("/api/overrides", summary="Update Manual Values & Expectations")
-def update_overrides(payload: OverridesRequest):
-    """Allows manual override of proprietary PMIs and expected consensus values."""
-    if payload.ism_manufacturing is not None:
-        PMI_OVERRIDES["ism_manufacturing"] = payload.ism_manufacturing
-    if payload.ism_non_manufacturing is not None:
-        PMI_OVERRIDES["ism_non_manufacturing"] = payload.ism_non_manufacturing
-    if payload.chicago_pmi is not None:
-        PMI_OVERRIDES["chicago_pmi"] = payload.chicago_pmi
-        
-    if payload.expected_values:
-        for k, v in payload.expected_values.items():
-            if k in EXPECTED_OVERRIDES:
-                EXPECTED_OVERRIDES[k] = v
-        
-    return {
-        "message": "Values updated successfully.",
-        "current_pmi_values": PMI_OVERRIDES,
-        "current_expected_values": EXPECTED_OVERRIDES
-    }
-
 @app.get("/api/fetch-consensus", summary="Fetch Expected/Consensus Data Automatically")
 def fetch_consensus_data():
-    """Scrapes ForexFactory weekly calendar and automatically matches expected consensus data."""
+    """Pulls this week's ForexFactory calendar and returns consensus forecasts matched to our indicators.
+    The values are returned to the client, which stores them; nothing is kept on the server."""
     try:
         url = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
         resp = requests.get(url, timeout=10)
@@ -375,49 +339,38 @@ def fetch_consensus_data():
             
             # Map events to our metrics
             if "unemployment rate" in title_lower:
-                EXPECTED_OVERRIDES["Unemployment Rate"] = val
                 found_updates["Unemployment Rate"] = val
             elif "unemployment claims" in title_lower:
-                EXPECTED_OVERRIDES["Initial Jobless Claims"] = val
                 found_updates["Initial Jobless Claims"] = val
             elif "non-farm employment change" in title_lower:
-                EXPECTED_OVERRIDES["Nonfarm Payrolls"] = val
                 found_updates["Nonfarm Payrolls"] = val
-            elif "cpi y/y" in title_lower:
-                EXPECTED_OVERRIDES["CPI (YoY)"] = val
-                found_updates["CPI (YoY)"] = val
             elif "core cpi y/y" in title_lower:
-                EXPECTED_OVERRIDES["Core CPI (YoY)"] = val
                 found_updates["Core CPI (YoY)"] = val
+            elif "cpi y/y" in title_lower:
+                found_updates["CPI (YoY)"] = val
             elif "ppi m/m" in title_lower and "core" not in title_lower:
-                EXPECTED_OVERRIDES["PPI (MoM)"] = val
                 found_updates["PPI (MoM)"] = val
             elif "ism manufacturing pmi" in title_lower:
-                EXPECTED_OVERRIDES["ISM Manufacturing PMI"] = val
                 found_updates["ISM Manufacturing PMI"] = val
             elif "ism services pmi" in title_lower or "ism non-manufacturing pmi" in title_lower:
-                EXPECTED_OVERRIDES["ISM Non-Manufacturing PMI"] = val
                 found_updates["ISM Non-Manufacturing PMI"] = val
             elif "chicago pmi" in title_lower:
-                EXPECTED_OVERRIDES["Chicago PMI"] = val
                 found_updates["Chicago PMI"] = val
             elif "cb consumer confidence" in title_lower:
-                EXPECTED_OVERRIDES["Consumer Confidence"] = val
                 found_updates["Consumer Confidence"] = val
                 
         return {
             "message": f"Successfully pulled {len(found_updates)} consensus estimates for this week.",
-            "updates_found": found_updates,
-            "current_expected_values": EXPECTED_OVERRIDES
+            "updates_found": found_updates
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch consensus data: {str(e)}")
 
 # Endpoint for raw data display
 @app.get("/api/raw-data", summary="Fetch Raw Macroeconomic & Market Data")
-def get_raw_data(fred_api_key: Optional[str] = Query(None, description="Optional FRED API Key")):
+def get_raw_data():
     """Pulls and returns the raw recent data series directly from FRED API and Yahoo Finance."""
-    fred = get_fred_client(fred_api_key)
+    fred = get_fred_client()
     
     raw_results = {}
     fred_series_map = {
@@ -454,18 +407,28 @@ def get_raw_data(fred_api_key: Optional[str] = Query(None, description="Optional
     # Add VIX raw data
     vix_data = fetch_vix_data()
     raw_results["VIX"] = vix_data
-    raw_results["PMI_OVERRIDES"] = PMI_OVERRIDES
     
     return raw_results
 
-# Main evaluated dashboard endpoint
-@app.get("/api/dashboard", summary="Full Macroeconomic Evaluated Dashboard")
-def get_dashboard(fred_api_key: Optional[str] = Query(None, description="Optional FRED API Key")):
+@app.get("/api/health", summary="Health check")
+def health():
+    return {"status": "ok", "fred_key_configured": bool(os.getenv("FRED_API_KEY"))}
+
+# Main evaluated dashboard endpoints
+@app.get("/api/dashboard", summary="Full Macroeconomic Evaluated Dashboard (no manual inputs)")
+def get_dashboard():
+    return build_dashboard(ManualInputs())
+
+@app.post("/api/dashboard", summary="Full Macroeconomic Evaluated Dashboard with manual PMI & consensus inputs")
+def post_dashboard(inputs: ManualInputs = Body(default_factory=ManualInputs)):
+    return build_dashboard(inputs)
+
+def build_dashboard(inputs: ManualInputs) -> Dict[str, Any]:
     """
-    Main API endpoint evaluating all macro indicators against strict thresholds,
-    predicting Fed Policy Action, determining Market Quadrant, and running Health Checks.
+    Evaluates all macro indicators against strict thresholds,
+    predicts Fed Policy Action, determines Market Quadrant, and runs Health Checks.
     """
-    fred = get_fred_client(fred_api_key)
+    fred = get_fred_client()
     
     # 1. Fetch FRED Series
     s_unrate = fetch_fred_series(fred, "UNRATE")
@@ -507,9 +470,9 @@ def get_dashboard(fred_api_key: Optional[str] = Query(None, description="Optiona
     val_sentiment = float(s_sentiment.iloc[-1])
     
     # PMIs (From manual overrides / defaults)
-    val_ism_mfg = PMI_OVERRIDES["ism_manufacturing"]
-    val_ism_non_mfg = PMI_OVERRIDES["ism_non_manufacturing"]
-    val_chicago = PMI_OVERRIDES["chicago_pmi"]
+    val_ism_mfg = inputs.pmi.ism_manufacturing
+    val_ism_non_mfg = inputs.pmi.ism_non_manufacturing
+    val_chicago = inputs.pmi.chicago_pmi
     
     # 3. Evaluate each metric against strict step-2 thresholds
     
@@ -527,12 +490,15 @@ def get_dashboard(fred_api_key: Optional[str] = Query(None, description="Optiona
         evaluate_metric("Inflation", "CPI (YoY)", round(cpi_yoy, 2), s_cpi.index[-1].strftime('%b %Y'), round(prev_cpi_yoy, 2) if prev_cpi_yoy is not None else None),
         evaluate_metric("Inflation", "Core CPI (YoY)", round(core_cpi_yoy, 2), s_core_cpi.index[-1].strftime('%b %Y'), round(prev_core_cpi_yoy, 2) if prev_core_cpi_yoy is not None else None),
         evaluate_metric("Inflation", "PPI (MoM)", round(ppi_mom, 2), s_ppi.index[-1].strftime('%b %Y'), round(prev_ppi_mom, 2) if prev_ppi_mom is not None else None),
-        evaluate_metric("Economic Activity", "ISM Manufacturing PMI", round(val_ism_mfg, 1) if val_ism_mfg is not None else None, "Current", PREVIOUS_OVERRIDES["ism_manufacturing"]),
-        evaluate_metric("Economic Activity", "ISM Non-Manufacturing PMI", round(val_ism_non_mfg, 1) if val_ism_non_mfg is not None else None, "Current", PREVIOUS_OVERRIDES["ism_non_manufacturing"]),
-        evaluate_metric("Economic Activity", "Chicago PMI", round(val_chicago, 1) if val_chicago is not None else None, "Current", PREVIOUS_OVERRIDES["chicago_pmi"]),
+        evaluate_metric("Economic Activity", "ISM Manufacturing PMI", round(val_ism_mfg, 1) if val_ism_mfg is not None else None, "Current", inputs.previous_pmi.ism_manufacturing),
+        evaluate_metric("Economic Activity", "ISM Non-Manufacturing PMI", round(val_ism_non_mfg, 1) if val_ism_non_mfg is not None else None, "Current", inputs.previous_pmi.ism_non_manufacturing),
+        evaluate_metric("Economic Activity", "Chicago PMI", round(val_chicago, 1) if val_chicago is not None else None, "Current", inputs.previous_pmi.chicago_pmi),
         evaluate_metric("Economic Activity", "Consumer Confidence", round(val_sentiment, 1), s_sentiment.index[-1].strftime('%b %Y'), round(s_sentiment.iloc[-2], 1) if len(s_sentiment) >= 2 else None)
     ]
     
+    for e in evaluations:
+        e["expected_value"] = inputs.expected_values.get(e["metric"])
+
     # 4. Fed Policy Action Prediction
     fed_prediction = predict_fed_policy(evaluations)
     
@@ -585,8 +551,10 @@ def get_dashboard(fred_api_key: Optional[str] = Query(None, description="Optiona
         }
     }
 
-# Friendly Root Endpoint displaying raw JSON & HTML browser dashboard view
-@app.get("/", response_class=HTMLResponse, summary="Backend Raw Data Display")
+FRONTEND_DIST = Path(os.getenv("FRONTEND_DIST", Path(__file__).parent / "frontend" / "dist"))
+
+# Friendly API landing page (also served at "/" when the frontend hasn't been built)
+@app.get("/api", response_class=HTMLResponse, summary="Backend Raw Data Display")
 def root_view():
     """Generates an HTML browser dashboard displaying the raw fetched data and backend API endpoints."""
     return f"""
@@ -625,3 +593,9 @@ def root_view():
     </body>
     </html>
     """
+
+if FRONTEND_DIST.is_dir():
+    # Mounted last so all /api routes and /docs take precedence
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
+else:
+    app.add_api_route("/", root_view, response_class=HTMLResponse, include_in_schema=False)
