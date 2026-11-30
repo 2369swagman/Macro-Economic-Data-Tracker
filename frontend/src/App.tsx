@@ -3,6 +3,7 @@ import { fetchDashboard, refreshAutoData, loadInputs, saveInputs, emptyInputs } 
 import type { ManualInputs, PmiValues } from './api';
 import { AlertCircle, CheckCircle, Clock, Save, TrendingUp, TrendingDown, Minus, RefreshCw, RotateCcw } from 'lucide-react';
 import clsx from 'clsx';
+import GrowthYieldMatrix from './GrowthYieldMatrix';
 import { twMerge } from 'tailwind-merge';
 
 const PMI_FIELDS: Record<string, keyof PmiValues> = {
@@ -348,6 +349,9 @@ export default function App() {
             </div>
           )}
         </section>
+
+        {/* Growth x Bond Yield reference matrix (static) */}
+        <GrowthYieldMatrix />
 
         {/* Indicators Table */}
         <section className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
