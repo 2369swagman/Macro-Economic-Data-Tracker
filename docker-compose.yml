@@ -4,4 +4,8 @@ services:
     ports:
       - "8000:8000"
     env_file: .env
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data   # keeps consensus/PMI history across restarts
     restart: unless-stopped

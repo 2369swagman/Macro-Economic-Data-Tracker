@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { fetchDashboard, fetchConsensus, loadInputs, saveInputs, emptyPmi } from './api';
+import { fetchDashboard, refreshAutoData, loadInputs, saveInputs, emptyInputs } from './api';
 import type { ManualInputs, PmiValues } from './api';
-import { AlertCircle, CheckCircle, Clock, Save, Edit2, TrendingUp, TrendingDown, Minus, RefreshCw } from 'lucide-react';
+import { AlertCircle, CheckCircle, Clock, Save, TrendingUp, TrendingDown, Minus, RefreshCw, RotateCcw } from 'lucide-react';
 import clsx from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
@@ -10,6 +10,12 @@ const PMI_FIELDS: Record<string, keyof PmiValues> = {
   "ISM Non-Manufacturing PMI": "ism_non_manufacturing",
   "Chicago PMI": "chicago_pmi",
 };
+
+const fmtDate = (iso?: string | null) =>
+  iso ? new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '';
+
+const fmtNum = (v: number | null | undefined) =>
+  v === null || v === undefined ? '' : Math.abs(v) >= 1000 ? v.toLocaleString() : String(v);
 
 function cn(...inputs: (string | undefined | null | false)[]) {
   return twMerge(clsx(inputs));
@@ -67,7 +73,7 @@ export default function App() {
   const [editingExpected, setEditingExpected] = useState<Record<string, string>>({});
   const [editingPmi, setEditingPmi] = useState<Record<string, string>>({});
   
-  // Manual PMIs and consensus values live in this browser (localStorage) and are sent with each request
+  // PMIs and consensus are automatic; manual overrides live in this browser (localStorage) and are sent with each request
   const [inputs, setInputs] = useState<ManualInputs>(() => loadInputs());
 
   const loadData = async (current: ManualInputs = inputs) => {
@@ -111,22 +117,25 @@ export default function App() {
     await applyInputs(next);
   };
 
-  const handleRollPeriod = async () => {
-    if (!confirm("Are you sure you want to start a new period? This will move current PMIs to 'Previous' and clear all current values and consensus expectations.")) return;
-    await applyInputs({ pmi: emptyPmi(), previous_pmi: { ...inputs.pmi }, expected_values: {} });
+  const handleClearOverrides = async () => {
+    if (!confirm("Clear all manual overrides and use the automatic PMI and consensus values?")) return;
+    await applyInputs(emptyInputs());
   };
 
-  const handleSyncExpected = async () => {
+  const handleRefresh = async () => {
     try {
       setLoading(true);
-      const res = await fetchConsensus();
-      alert(res.message);
-      await applyInputs({ ...inputs, expected_values: { ...inputs.expected_values, ...res.updates_found } });
-    } catch (err: any) {
-      alert("Failed to sync expected data");
-      setLoading(false);
+      await refreshAutoData();
+    } catch {
+      // Source problems are reported in the dashboard itself; still reload it.
     }
+    await loadData();
   };
+
+  const hasOverrides =
+    Object.values(inputs.pmi).some((v) => v !== null) ||
+    Object.values(inputs.previous_pmi).some((v) => v !== null) ||
+    Object.values(inputs.expected_values).some((v) => v !== null && v !== undefined);
 
   if (loading && !data) {
     return (
@@ -149,6 +158,8 @@ export default function App() {
   }
 
   const { fed_policy_prediction, market_quadrant, market_health_checks, macro_indicators } = data;
+  const regional = data.regional_fed_composite;
+  const sourceErrors: string[] = data.data_source_errors || [];
 
   return (
     <div className="min-h-screen bg-slate-50 p-6 md:p-12 font-sans text-slate-900">
@@ -344,19 +355,22 @@ export default function App() {
             <h2 className="text-lg font-bold">Macroeconomic Indicators</h2>
             <div className="flex gap-3">
               <button 
-                onClick={handleSyncExpected}
+                onClick={handleRefresh}
                 className="flex items-center gap-2 bg-white text-blue-600 border border-blue-200 px-4 py-2 rounded-lg text-sm font-semibold hover:bg-blue-50 transition-colors"
                 disabled={loading}
+                title="Re-download consensus forecasts and PMI releases"
               >
-                <RefreshCw size={16} /> Sync Expected
+                <RefreshCw size={16} className={loading ? "animate-spin" : undefined} /> Refresh data
               </button>
-              <button 
-                onClick={handleRollPeriod}
-                className="flex items-center gap-2 bg-white text-slate-700 border border-slate-300 px-4 py-2 rounded-lg text-sm font-semibold hover:bg-slate-50 transition-colors"
-                disabled={loading}
-              >
-                <Clock size={16} /> Start New Period
-              </button>
+              {hasOverrides && (
+                <button 
+                  onClick={handleClearOverrides}
+                  className="flex items-center gap-2 bg-white text-slate-700 border border-slate-300 px-4 py-2 rounded-lg text-sm font-semibold hover:bg-slate-50 transition-colors"
+                  disabled={loading}
+                >
+                  <RotateCcw size={16} /> Clear overrides
+                </button>
+              )}
               {(Object.keys(editingExpected).length > 0 || Object.keys(editingPmi).length > 0) && (
                 <button 
                   onClick={handleSaveOverrides}
@@ -368,6 +382,15 @@ export default function App() {
               )}
             </div>
           </div>
+          {sourceErrors.length > 0 && (
+            <div className="px-4 py-2 bg-amber-50 border-b border-amber-200 text-xs text-amber-800 space-y-0.5">
+              {sourceErrors.map((e, i) => (
+                <div key={i} className="flex items-start gap-1.5">
+                  <AlertCircle size={12} className="mt-0.5 flex-shrink-0" /> {e}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm whitespace-nowrap">
               <thead className="bg-slate-100 text-slate-600 border-b border-slate-200">
@@ -383,8 +406,17 @@ export default function App() {
               <tbody className="divide-y divide-slate-100">
                 {macro_indicators.map((ind: any, i: number) => {
                   const isPMI = ["ISM Manufacturing PMI", "ISM Non-Manufacturing PMI", "Chicago PMI"].includes(ind.metric);
-                  const pmiValue = editingPmi[ind.metric] !== undefined ? editingPmi[ind.metric] : (ind.value !== null ? ind.value : "");
-                  const expValue = editingExpected[ind.metric] !== undefined ? editingExpected[ind.metric] : (ind.expected_value !== null ? ind.expected_value : "");
+                  // Inputs hold only the override; the automatic value shows as the placeholder.
+                  const pmiField = PMI_FIELDS[ind.metric];
+                  const pmiOverride = pmiField ? inputs.pmi[pmiField] : null;
+                  const pmiValue = editingPmi[ind.metric] !== undefined ? editingPmi[ind.metric] : (pmiOverride ?? "");
+                  const expOverride = inputs.expected_values[ind.metric];
+                  const expValue = editingExpected[ind.metric] !== undefined ? editingExpected[ind.metric] : (expOverride ?? "");
+                  const expNote = expOverride != null
+                    ? `Manual override${ind.auto_expected_value != null ? ` (auto: ${fmtNum(ind.auto_expected_value)})` : ""}`
+                    : ind.expected_source
+                      ? `${ind.expected_source} · ${ind.expected_released ? "released" : "due"} ${fmtDate(ind.expected_release_date)}`
+                      : "No forecast this week";
 
                   return (
                     <tr key={i} className="hover:bg-slate-50 transition-colors">
@@ -403,16 +435,25 @@ export default function App() {
                       
                       <td className="p-4 font-mono">
                         {isPMI ? (
+                          <>
                           <div className="flex items-center gap-2">
                             <input 
                               type="number" 
                               value={pmiValue}
                               onChange={(e) => setEditingPmi({...editingPmi, [ind.metric]: e.target.value})}
-                              placeholder="Manual Input"
-                              className="border border-slate-300 rounded px-2 py-1 text-sm w-24 bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                              placeholder={ind.auto_value != null ? String(ind.auto_value) : "Enter value"}
+                              className={cn(
+                                "border rounded px-2 py-1 text-sm w-24 bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                                pmiOverride != null ? "border-amber-400" : "border-slate-300 placeholder:text-slate-900"
+                              )}
                             />
-                            {ind.value === null && <Edit2 size={14} className="text-slate-400" />}
                           </div>
+                          <div className="text-[10px] text-slate-400 font-sans mt-1">
+                            {pmiOverride != null
+                              ? `Manual override${ind.auto_value != null ? ` (auto: ${ind.auto_value})` : ""}`
+                              : ind.value_source || "No automatic value yet"}
+                          </div>
+                          </>
                         ) : (
                           <span>{ind.value !== null ? ind.value : "N/A"}</span>
                         )}
@@ -424,10 +465,14 @@ export default function App() {
                             type="number" 
                             value={expValue}
                             onChange={(e) => setEditingExpected({...editingExpected, [ind.metric]: e.target.value})}
-                            placeholder="Add Expected"
-                            className="border border-slate-300 rounded px-2 py-1 text-sm w-28 bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                            placeholder={ind.auto_expected_value != null ? fmtNum(ind.auto_expected_value) : "—"}
+                            className={cn(
+                              "border rounded px-2 py-1 text-sm w-28 bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                              expOverride != null ? "border-amber-400" : "border-slate-300 placeholder:text-slate-900"
+                            )}
                           />
                         </div>
+                        <div className="text-[10px] text-slate-400 mt-1">{expNote}</div>
                       </td>
                       
                       <td className="p-4">
@@ -455,7 +500,34 @@ export default function App() {
               </tbody>
             </table>
           </div>
+          <div className="px-4 py-2 border-t border-slate-100 text-[11px] text-slate-400">
+            Type a number to override an automatic value; clear the box to go back to automatic. Overrides are outlined in amber and saved in this browser.
+          </div>
         </section>
+
+        {regional && (
+          <section className="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+              <h2 className="text-lg font-bold">Regional Fed Manufacturing Composite</h2>
+              <span className="text-xs text-slate-400">{regional.period} · {regional.source} · context only, not scored</span>
+            </div>
+            <div className="grid md:grid-cols-4 gap-4">
+              <div className="p-4 rounded-lg border border-slate-100 bg-slate-50">
+                <div className="font-semibold text-sm">Composite (avg)</div>
+                <div className={cn("text-2xl font-bold", regional.value > 0 ? "text-green-600" : "text-red-600")}>{regional.value}</div>
+                <div className="text-xs text-slate-500">{regional.reading}{regional.previous_value != null ? ` · prev ${regional.previous_value}` : ""}</div>
+              </div>
+              {regional.components.map((c: any) => (
+                <div key={c.series_id} className="p-4 rounded-lg border border-slate-100">
+                  <div className="font-semibold text-sm">{c.name}</div>
+                  <div className={cn("text-xl font-bold", c.value > 0 ? "text-green-600" : "text-red-600")}>{c.value}</div>
+                  <div className="text-xs text-slate-500">{c.period}{c.previous_value != null ? ` · prev ${c.previous_value}` : ""}</div>
+                </div>
+              ))}
+            </div>
+            <p className="text-[11px] text-slate-400 mt-3">General business activity diffusion indexes: above 0 means more firms report growth than decline.</p>
+          </section>
+        )}
 
       </div>
     </div>

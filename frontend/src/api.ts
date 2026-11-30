@@ -28,10 +28,14 @@ export const emptyInputs = (): ManualInputs => ({
   expected_values: {},
 });
 
-const STORAGE_KEY = 'macro-dashboard-manual-inputs-v1';
+// v2: values are now automatic and these are only overrides. v1 held hand-typed / synced
+// numbers that would mask the automatic ones, so it is dropped rather than migrated.
+const STORAGE_KEY = 'macro-dashboard-manual-overrides-v2';
+const OLD_STORAGE_KEYS = ['macro-dashboard-manual-inputs-v1'];
 
 export const loadInputs = (): ManualInputs => {
   try {
+    OLD_STORAGE_KEYS.forEach((k) => localStorage.removeItem(k));
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return emptyInputs();
     const parsed = JSON.parse(raw);
@@ -58,7 +62,8 @@ export const fetchDashboard = async (inputs: ManualInputs) => {
   return response.data;
 };
 
-export const fetchConsensus = async () => {
-  const response = await axios.get(`${API_BASE}/fetch-consensus`);
-  return response.data as { message: string; updates_found: Record<string, number> };
+// Re-downloads the automatic sources (ForexFactory feed, ISM reports) on the server.
+export const refreshAutoData = async () => {
+  const response = await axios.get(`${API_BASE}/auto-data`, { params: { refresh: true } });
+  return response.data as { source_errors: string[] };
 };

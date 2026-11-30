@@ -43,8 +43,22 @@ cd frontend && npm run dev                 # terminal 2, open http://localhost:5
 
 - `main.py`: FastAPI app. Fetches FRED series (cached in memory for `CACHE_TTL_SECONDS`, default 1 hour), scores the indicators, and serves the built frontend from `frontend/dist`.
 - `frontend/`: React + Vite + Tailwind single-page app.
-- ISM Manufacturing, ISM Services and Chicago PMI aren't free on FRED, so you type them in. Those values and the consensus estimates are saved in your browser (localStorage) and sent with each dashboard request, so the server keeps no state.
-- **Sync Expected** pulls this week's consensus forecasts from the ForexFactory calendar.
+- `data_sources.py`: free, automatic sources for consensus forecasts and PMIs (no keys needed).
+
+### Where consensus and PMI numbers come from
+
+| Data | Source | Notes |
+| --- | --- | --- |
+| Consensus forecasts | ForexFactory weekly feed (`ff_calendar_thisweek.json`) | Only covers the current week, so every pull is saved to `data/ff_history.json`. The dashboard shows the forecast for the next upcoming release, else the latest one seen. |
+| ISM Manufacturing / Services PMI | ISM Report On Business pages on ismworld.org | Headline and prior month parsed from the public monthly release. The site sometimes shows anonymous visitors a bot check; we don't try to get past it, we fall back to the last stored value or the ForexFactory print and try again on the next refresh. |
+| Chicago PMI | ForexFactory feed "previous" value | The publisher (MNI) has no free feed, so the latest print shows up in the feed during release week and is kept in history. It can lag about a month; type the number in to override. |
+| Regional Fed manufacturing composite | FRED: Philadelphia, Empire State and Dallas Fed surveys | Context only (not scored). Average of the three general-activity diffusion indexes; above 0 means expanding. |
+
+Each source fails independently: the dashboard still renders, shows what it used, and lists any source that failed.
+Manual entries are optional overrides saved in your browser (localStorage); clear a box to go back to the automatic value.
+Automatic sources are cached in memory for `AUTO_CACHE_TTL_SECONDS` (default: `CACHE_TTL_SECONDS`, 1 hour). **Refresh data** re-downloads them.
+
+Tests for the parsers: `.venv/bin/python tests/test_data_sources.py`
 
 ### API
 
@@ -53,5 +67,6 @@ cd frontend && npm run dev                 # terminal 2, open http://localhost:5
 | `GET /api/dashboard` | Evaluated dashboard with no manual inputs |
 | `POST /api/dashboard` | Same, with `{pmi, previous_pmi, expected_values}` in the body |
 | `GET /api/raw-data` | Latest raw FRED series and VIX |
-| `GET /api/fetch-consensus` | This week's consensus forecasts |
+| `GET /api/auto-data?refresh=true` | Automatic PMI readings, consensus forecasts and source errors |
+| `GET /api/fetch-consensus` | Consensus forecasts only (kept for compatibility) |
 | `GET /api/health` | Health check |
