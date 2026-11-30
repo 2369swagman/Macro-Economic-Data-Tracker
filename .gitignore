@@ -10,3 +10,6 @@ frontend/dist/
 # Mac OS
 .DS_Store
 .venv/
+
+# Persisted ForexFactory / ISM history (built up at runtime)
+data/

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from fredapi import Fred
 import yfinance as yf
 from dotenv import load_dotenv
+import data_sources
 
 # Load environment variables
 load_dotenv()
@@ -34,8 +35,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Manual inputs (PMIs and consensus values) are kept in the browser and sent with each
-# dashboard request, so the API holds no state and survives restarts / multiple instances.
+# PMIs and consensus values are fetched automatically (see data_sources.py). Manual entries are
+# optional overrides kept in the browser and sent with each dashboard request; a non-null
+# override wins over the automatic value.
 class PmiValues(BaseModel):
     ism_manufacturing: Optional[float] = Field(None, description="ISM Manufacturing PMI value")
     ism_non_manufacturing: Optional[float] = Field(None, description="ISM Non-Manufacturing PMI value")
@@ -297,74 +299,20 @@ def calculate_market_quadrant(val_ffr: float, ffr_trend: str, walcl_latest: floa
 
 @app.get("/api/fetch-consensus", summary="Fetch Expected/Consensus Data Automatically")
 def fetch_consensus_data():
-    """Pulls this week's ForexFactory calendar and returns consensus forecasts matched to our indicators.
-    The values are returned to the client, which stores them; nothing is kept on the server."""
-    try:
-        url = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
-        resp = requests.get(url, timeout=10)
-        resp.raise_for_status()
-        
-        root = ET.fromstring(resp.content)
-        
-        def parse_val(s: str) -> Optional[float]:
-            if not s: return None
-            s = s.strip().upper().replace(',', '')
-            mult = 1
-            if s.endswith('%'): s = s[:-1]
-            elif s.endswith('K'): 
-                s = s[:-1]
-                mult = 1000
-            elif s.endswith('M'):
-                s = s[:-1]
-                mult = 1000000
-            try: return float(s) * mult
-            except ValueError: return None
-            
-        found_updates = {}
-        
-        for event in root.findall('event'):
-            country = event.find('country').text if event.find('country') is not None else ""
-            if country != "USD":
-                continue
-                
-            title = event.find('title').text if event.find('title') is not None else ""
-            forecast_node = event.find('forecast')
-            forecast_str = forecast_node.text if forecast_node is not None else ""
-            val = parse_val(forecast_str)
-            
-            if val is None:
-                continue
-                
-            title_lower = title.lower()
-            
-            # Map events to our metrics
-            if "unemployment rate" in title_lower:
-                found_updates["Unemployment Rate"] = val
-            elif "unemployment claims" in title_lower:
-                found_updates["Initial Jobless Claims"] = val
-            elif "non-farm employment change" in title_lower:
-                found_updates["Nonfarm Payrolls"] = val
-            elif "core cpi y/y" in title_lower:
-                found_updates["Core CPI (YoY)"] = val
-            elif "cpi y/y" in title_lower:
-                found_updates["CPI (YoY)"] = val
-            elif "ppi m/m" in title_lower and "core" not in title_lower:
-                found_updates["PPI (MoM)"] = val
-            elif "ism manufacturing pmi" in title_lower:
-                found_updates["ISM Manufacturing PMI"] = val
-            elif "ism services pmi" in title_lower or "ism non-manufacturing pmi" in title_lower:
-                found_updates["ISM Non-Manufacturing PMI"] = val
-            elif "chicago pmi" in title_lower:
-                found_updates["Chicago PMI"] = val
-            elif "cb consumer confidence" in title_lower:
-                found_updates["Consumer Confidence"] = val
-                
-        return {
-            "message": f"Successfully pulled {len(found_updates)} consensus estimates for this week.",
-            "updates_found": found_updates
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch consensus data: {str(e)}")
+    """Refreshes the ForexFactory weekly feed and returns the consensus forecast per indicator
+    (next upcoming release, else the most recent one seen). Kept for backward compatibility;
+    the dashboard now applies these automatically."""
+    ff = data_sources.get_ff(force=True)
+    consensus = data_sources.consensus_from_history(ff["history"])
+    updates = {k: v["value"] for k, v in consensus.items()}
+    msg = f"Pulled {len(updates)} consensus estimates."
+    if ff["error"]:
+        msg += " " + ff["error"]
+    return {"message": msg, "updates_found": updates, "details": consensus}
+
+@app.get("/api/auto-data", summary="Automatic PMI readings and consensus forecasts")
+def auto_data(refresh: bool = Query(False, description="Bypass the cache and re-download sources")):
+    return data_sources.get_auto_data(force=refresh)
 
 # Endpoint for raw data display
 @app.get("/api/raw-data", summary="Fetch Raw Macroeconomic & Market Data")
@@ -469,10 +417,30 @@ def build_dashboard(inputs: ManualInputs) -> Dict[str, Any]:
     # Consumer Confidence (Using UMich Sentiment Index)
     val_sentiment = float(s_sentiment.iloc[-1])
     
-    # PMIs (From manual overrides / defaults)
-    val_ism_mfg = inputs.pmi.ism_manufacturing
-    val_ism_non_mfg = inputs.pmi.ism_non_manufacturing
-    val_chicago = inputs.pmi.chicago_pmi
+    # PMIs and consensus: automatic sources, with manual overrides taking precedence
+    try:
+        auto = data_sources.get_auto_data()
+    except Exception as e:  # never let a scraping problem take the dashboard down
+        auto = {"pmi": {}, "consensus": {}, "source_errors": [f"Automatic sources failed: {e}"]}
+
+    def pmi_row(metric: str, field: str) -> Dict[str, Any]:
+        a = auto["pmi"].get(metric, {})
+        manual = getattr(inputs.pmi, field)
+        manual_prev = getattr(inputs.previous_pmi, field)
+        value = manual if manual is not None else a.get("value")
+        return {
+            "value": round(value, 1) if value is not None else None,
+            "previous": manual_prev if manual_prev is not None else a.get("previous_value"),
+            "period": a.get("period") or ("Manual" if manual is not None else "Not yet available"),
+            "source": "Manual override" if manual is not None else a.get("source"),
+            "auto_value": a.get("value"),
+        }
+
+    pmi_rows = {
+        "ISM Manufacturing PMI": pmi_row("ISM Manufacturing PMI", "ism_manufacturing"),
+        "ISM Non-Manufacturing PMI": pmi_row("ISM Non-Manufacturing PMI", "ism_non_manufacturing"),
+        "Chicago PMI": pmi_row("Chicago PMI", "chicago_pmi"),
+    }
     
     # 3. Evaluate each metric against strict step-2 thresholds
     
@@ -490,14 +458,23 @@ def build_dashboard(inputs: ManualInputs) -> Dict[str, Any]:
         evaluate_metric("Inflation", "CPI (YoY)", round(cpi_yoy, 2), s_cpi.index[-1].strftime('%b %Y'), round(prev_cpi_yoy, 2) if prev_cpi_yoy is not None else None),
         evaluate_metric("Inflation", "Core CPI (YoY)", round(core_cpi_yoy, 2), s_core_cpi.index[-1].strftime('%b %Y'), round(prev_core_cpi_yoy, 2) if prev_core_cpi_yoy is not None else None),
         evaluate_metric("Inflation", "PPI (MoM)", round(ppi_mom, 2), s_ppi.index[-1].strftime('%b %Y'), round(prev_ppi_mom, 2) if prev_ppi_mom is not None else None),
-        evaluate_metric("Economic Activity", "ISM Manufacturing PMI", round(val_ism_mfg, 1) if val_ism_mfg is not None else None, "Current", inputs.previous_pmi.ism_manufacturing),
-        evaluate_metric("Economic Activity", "ISM Non-Manufacturing PMI", round(val_ism_non_mfg, 1) if val_ism_non_mfg is not None else None, "Current", inputs.previous_pmi.ism_non_manufacturing),
-        evaluate_metric("Economic Activity", "Chicago PMI", round(val_chicago, 1) if val_chicago is not None else None, "Current", inputs.previous_pmi.chicago_pmi),
+        *[evaluate_metric("Economic Activity", m, r["value"], r["period"], r["previous"]) for m, r in pmi_rows.items()],
         evaluate_metric("Economic Activity", "Consumer Confidence", round(val_sentiment, 1), s_sentiment.index[-1].strftime('%b %Y'), round(s_sentiment.iloc[-2], 1) if len(s_sentiment) >= 2 else None)
     ]
     
     for e in evaluations:
-        e["expected_value"] = inputs.expected_values.get(e["metric"])
+        cons = auto["consensus"].get(e["metric"], {})
+        manual = inputs.expected_values.get(e["metric"])
+        e["expected_value"] = manual if manual is not None else cons.get("value")
+        e["expected_source"] = "Manual override" if manual is not None else cons.get("source")
+        e["expected_release_date"] = None if manual is not None else cons.get("release_date")
+        e["expected_released"] = None if manual is not None else cons.get("released")
+        e["auto_expected_value"] = cons.get("value")
+        if e["metric"] in pmi_rows:
+            e["value_source"] = pmi_rows[e["metric"]]["source"]
+            e["auto_value"] = pmi_rows[e["metric"]]["auto_value"]
+        else:
+            e["value_source"] = "FRED"
 
     # 4. Fed Policy Action Prediction
     fed_prediction = predict_fed_policy(evaluations)
@@ -543,6 +520,8 @@ def build_dashboard(inputs: ManualInputs) -> Dict[str, Any]:
         "market_quadrant": market_quadrant,
         "market_health_checks": health_checks,
         "macro_indicators": evaluations,
+        "regional_fed_composite": data_sources.regional_fed_composite(lambda sid: fetch_fred_series(fred, sid)),
+        "data_source_errors": auto["source_errors"],
         "raw_series_snapshot": {
             "ffr_current": round(val_ffr, 2),
             "walcl_total_millions": round(walcl_latest, 0),
