@@ -1,8 +1,15 @@
-import React, { useEffect, useState } from 'react';
-import { fetchDashboard, updateOverrides, rollPeriod, fetchConsensus } from './api';
+import { useEffect, useState } from 'react';
+import { fetchDashboard, fetchConsensus, loadInputs, saveInputs, emptyPmi } from './api';
+import type { ManualInputs, PmiValues } from './api';
 import { AlertCircle, CheckCircle, Clock, Save, Edit2, TrendingUp, TrendingDown, Minus, RefreshCw } from 'lucide-react';
 import clsx from 'clsx';
 import { twMerge } from 'tailwind-merge';
+
+const PMI_FIELDS: Record<string, keyof PmiValues> = {
+  "ISM Manufacturing PMI": "ism_manufacturing",
+  "ISM Non-Manufacturing PMI": "ism_non_manufacturing",
+  "Chicago PMI": "chicago_pmi",
+};
 
 function cn(...inputs: (string | undefined | null | false)[]) {
   return twMerge(clsx(inputs));
@@ -60,14 +67,17 @@ export default function App() {
   const [editingExpected, setEditingExpected] = useState<Record<string, string>>({});
   const [editingPmi, setEditingPmi] = useState<Record<string, string>>({});
   
-  const loadData = async () => {
+  // Manual PMIs and consensus values live in this browser (localStorage) and are sent with each request
+  const [inputs, setInputs] = useState<ManualInputs>(() => loadInputs());
+
+  const loadData = async (current: ManualInputs = inputs) => {
     try {
       setLoading(true);
-      const dashboard = await fetchDashboard();
+      const dashboard = await fetchDashboard(current);
       setData(dashboard);
       setError(null);
     } catch (err: any) {
-      setError(err.message || 'Failed to fetch dashboard data');
+      setError(err.response?.data?.detail || err.message || 'Failed to fetch dashboard data');
     } finally {
       setLoading(false);
     }
@@ -77,43 +87,33 @@ export default function App() {
     loadData();
   }, []);
 
+  const applyInputs = async (next: ManualInputs) => {
+    setInputs(next);
+    saveInputs(next);
+    setEditingExpected({});
+    setEditingPmi({});
+    await loadData(next);
+  };
+
   const handleSaveOverrides = async () => {
-    try {
-      setLoading(true);
-      const payload: any = { expected_values: {} };
-      
-      if (editingPmi["ISM Manufacturing PMI"]) payload.ism_manufacturing = parseFloat(editingPmi["ISM Manufacturing PMI"]);
-      if (editingPmi["ISM Non-Manufacturing PMI"]) payload.ism_non_manufacturing = parseFloat(editingPmi["ISM Non-Manufacturing PMI"]);
-      if (editingPmi["Chicago PMI"]) payload.chicago_pmi = parseFloat(editingPmi["Chicago PMI"]);
-      
-      Object.keys(editingExpected).forEach(key => {
-        if (editingExpected[key] !== undefined && editingExpected[key] !== "") {
-          payload.expected_values[key] = parseFloat(editingExpected[key]);
-        }
-      });
-      
-      await updateOverrides(payload);
-      setEditingExpected({});
-      setEditingPmi({});
-      await loadData();
-    } catch (err: any) {
-      alert("Failed to save overrides");
-      setLoading(false);
-    }
+    const next: ManualInputs = {
+      ...inputs,
+      pmi: { ...inputs.pmi },
+      expected_values: { ...inputs.expected_values },
+    };
+    Object.entries(editingPmi).forEach(([metric, raw]) => {
+      const field = PMI_FIELDS[metric];
+      if (field) next.pmi[field] = raw === "" ? null : parseFloat(raw);
+    });
+    Object.entries(editingExpected).forEach(([metric, raw]) => {
+      next.expected_values[metric] = raw === "" ? null : parseFloat(raw);
+    });
+    await applyInputs(next);
   };
 
   const handleRollPeriod = async () => {
     if (!confirm("Are you sure you want to start a new period? This will move current PMIs to 'Previous' and clear all current values and consensus expectations.")) return;
-    try {
-      setLoading(true);
-      await rollPeriod();
-      setEditingExpected({});
-      setEditingPmi({});
-      await loadData();
-    } catch (err: any) {
-      alert("Failed to roll period");
-      setLoading(false);
-    }
+    await applyInputs({ pmi: emptyPmi(), previous_pmi: { ...inputs.pmi }, expected_values: {} });
   };
 
   const handleSyncExpected = async () => {
@@ -121,7 +121,7 @@ export default function App() {
       setLoading(true);
       const res = await fetchConsensus();
       alert(res.message);
-      await loadData();
+      await applyInputs({ ...inputs, expected_values: { ...inputs.expected_values, ...res.updates_found } });
     } catch (err: any) {
       alert("Failed to sync expected data");
       setLoading(false);
@@ -148,7 +148,7 @@ export default function App() {
     );
   }
 
-  const { fed_policy_prediction, market_quadrant, market_health_checks, macro_indicators, raw_series_snapshot } = data;
+  const { fed_policy_prediction, market_quadrant, market_health_checks, macro_indicators } = data;
 
   return (
     <div className="min-h-screen bg-slate-50 p-6 md:p-12 font-sans text-slate-900">
@@ -201,7 +201,7 @@ export default function App() {
                 <div className="text-xs text-slate-500 mt-1">{market_health_checks.vix.status}</div>
               </div>
               <div className={cn("text-2xl font-bold", market_health_checks.vix.alert ? "text-red-500" : "text-green-500")}>
-                {market_health_checks.vix.latest_vix}
+                {market_health_checks.vix.latest_vix ?? "N/A"}
               </div>
             </div>
             
