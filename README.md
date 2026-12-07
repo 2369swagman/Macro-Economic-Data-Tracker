@@ -39,6 +39,17 @@ Run the API and the Vite dev server side by side. Vite forwards `/api` to port 8
 cd frontend && npm run dev                 # terminal 2, open http://localhost:5173
 ```
 
+## Host it online (Render, free)
+
+The repo includes a `render.yaml` Blueprint that deploys the same Docker image as a free Render web service.
+
+1. Sign in at https://render.com with GitHub and allow access to this repo.
+2. **New > Blueprint**, pick this repo, and click **Apply**.
+3. When Render asks for `FRED_API_KEY`, paste your key there. It is stored as a Render secret, never in git or the browser. To change it later: service > **Environment**.
+4. Open the `https://macro-economic-tracker-xxxx.onrender.com` URL Render gives you. `/api/health` should show `"fred_key_configured": true`.
+
+Every push to `main` redeploys automatically. Free services sleep after 15 minutes without visits, so the first load after a quiet spell takes about a minute.
+
 ## How it works
 
 - `main.py`: FastAPI app. Fetches FRED series (cached in memory for `CACHE_TTL_SECONDS`, default 1 hour), scores the indicators, and serves the built frontend from `frontend/dist`.
