@@ -1,0 +1,16 @@
+# Render Blueprint: one free Docker web service.
+# Deploy: Render dashboard > New > Blueprint > pick this repo.
+# Render asks for FRED_API_KEY during setup (sync: false keeps it out of git).
+services:
+  - type: web
+    name: macro-economic-tracker
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: FRED_API_KEY
+        sync: false
+      - key: CACHE_TTL_SECONDS
+        value: "3600"
