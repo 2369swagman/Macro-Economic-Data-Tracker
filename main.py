@@ -87,28 +87,42 @@ def fetch_fred_series(fred: Fred, series_id: str, limit_months: int = 24) -> pd.
             detail=f"Failed to fetch FRED series '{series_id}': {str(e)}"
         )
 
-# Helper to fetch VIX via yfinance
+# Helper to fetch VIX: FRED's daily VIXCLS first (works from cloud hosts),
+# falling back to Yahoo Finance, which often rate-limits cloud IPs.
+def _vix_result(latest_val: float, source: str, as_of: str) -> Dict[str, Any]:
+    alert = latest_val > 30.0
+    return {
+        "latest_vix": round(latest_val, 2),
+        "status": "High Fear Alert" if alert else "Optimism / Low Fear",
+        "alert": alert,
+        "source": source,
+        "as_of": as_of,
+    }
+
 def fetch_vix_data() -> Dict[str, Any]:
     cached = _cache_get("vix")
     if cached is not None:
         return cached
     unavailable = {"latest_vix": None, "status": "VIX data unavailable", "alert": False}
+    errors = []
+    if os.getenv("FRED_API_KEY"):
+        try:
+            series = get_fred_client().get_series("VIXCLS").dropna()
+            if not series.empty:
+                result = _vix_result(float(series.iloc[-1]), "FRED VIXCLS", series.index[-1].strftime("%Y-%m-%d"))
+                _cache_set("vix", result)
+                return result
+        except Exception as e:
+            errors.append(f"FRED: {e}")
     try:
-        ticker = yf.Ticker("^VIX")
-        hist = ticker.history(period="5d")
-        if hist.empty:
-            return unavailable
-        latest_val = float(hist["Close"].iloc[-1])
-        alert = latest_val > 30.0
-        result = {
-            "latest_vix": round(latest_val, 2),
-            "status": "High Fear Alert" if alert else "Optimism / Low Fear",
-            "alert": alert
-        }
-        _cache_set("vix", result)
-        return result
+        hist = yf.Ticker("^VIX").history(period="5d")
+        if not hist.empty:
+            result = _vix_result(float(hist["Close"].iloc[-1]), "Yahoo Finance", hist.index[-1].strftime("%Y-%m-%d"))
+            _cache_set("vix", result)
+            return result
     except Exception as e:
-        return {**unavailable, "error": str(e)}
+        errors.append(f"Yahoo: {e}")
+    return {**unavailable, "error": "; ".join(errors)} if errors else unavailable
 
 # Categorize individual metrics
 def evaluate_metric(category: str, metric_name: str, value: Optional[float], observation_period: str = "", previous_value: Optional[float] = None) -> Dict[str, Any]:
